@@ -1,13 +1,11 @@
 
 # normIndiv ----
 #
-# Comment about forcings: Currently, forcings are handled within IQRtools.
-# IQRtools uses its own normIndiv function (dMod_normL2_indiv) which generates
-# a prediction by condition with prd(...., condition = cn). The prd function
-# has the specific forcings available at each condition.
-# What we try to accomplish with normIndiv here is that we provide a prd0
-# that is aware of forcings. However, the exact values by condition are provided
-# via the forcings argument.
+# Forcings: prd0 is a general prediction function (e.g. g*x*p) whose ODE model declares
+# the forcings (odemodel(..., forcings = ...)). The individual forcing values are
+# provided via the forcings argument as list by condition. Before the prediction of a
+# condition is evaluated, normIndiv() sets the forcings of all Xs()/Xf() functions
+# contained in prd0 to the condition-specific values.
 
 
 #' @rdname normL2
@@ -15,7 +13,12 @@
 #' @param prd0 prediction function object. Should be the underlying prediction function which can 
 #' be used for all individuals
 #' @param errmodel error model function object.
-#' @param forcings list with data frames by individual with the forcings
+#' @param forcings Named list (names = conditions) of data frames with columns name, time and
+#' value, holding the individual forcings. The forcings must be declared in the ODE model
+#' underlying prd0 (`odemodel(..., forcings = ...)`). For each condition, the forcings of all
+#' `Xs()`/`Xf()` prediction functions contained in prd0 are set to the condition-specific values
+#' before the prediction is evaluated. Must provide forcings for all conditions in data.
+#' NULL (default) if the model has no forcings or the forcings defined in `Xs()` should be used.
 #' @param iiv Names of the IIV parameters, e.g., "ETA_CL", "ETA_Vc"
 #' @param conditional Data frame defining "local" parameters. Should be a data.frame with
 #' columns parname (char), covname (char), covvalue (char). The data frame defines for whic
@@ -28,6 +31,7 @@
 #' @param attr.name Store the objetive function value additionally in the attributes under "attr.name".
 #' 
 #' @return Objective function object
+#' @export
 normIndiv <- function(data,
                       prd0,
                       errmodel = NULL,
@@ -56,6 +60,19 @@ normIndiv <- function(data,
     cn_prd <- prd0.conditions[1]
     warning("prd0 contains named conditions. Only ", cn_prd, "will be used.\n",
             "Preferably, use a general prediction function with no specific conditions.")
+  }
+  
+  # .. 1b Forcings ----- #
+  forcings.envs <- NULL
+  if (!is.null(forcings)) {
+    if (!is.list(forcings) || is.data.frame(forcings) || is.null(names(forcings)))
+      stop("Argument 'forcings' must be a named list (names = conditions) of data frames with columns name, time, value.")
+    missing.forcings <- setdiff(data.conditions, names(forcings))
+    if (length(missing.forcings))
+      stop("No forcings provided for the following conditions: ", paste0(missing.forcings, collapse = ", "))
+    forcings.envs <- get_forcings_envs(prd0)
+    if (length(forcings.envs) == 0)
+      stop("Forcings are provided but prd0 does not contain a prediction function (Xs or Xf) of an ODE model with forcings.")
   }
   
   # .. 2 Simulation times ----- #
@@ -119,6 +136,13 @@ normIndiv <- function(data,
     }
     
     # .. 3 Evaluate norm ----- #
+    
+    # Forcings are set condition-wise in the controls of prd0, restore afterwards
+    if (length(forcings.envs)) {
+      forcings.original <- lapply(forcings.envs, function(env) env$controls$forcings)
+      on.exit(for (i in seq_along(forcings.envs)) forcings.envs[[i]]$controls["forcings"] <- list(forcings.original[[i]]), add = TRUE)
+    }
+    
     outlist <- parallel::mclapply(conditions, function(cn) {
       # outlist <- lapply(conditions, function(cn) {
       
@@ -130,6 +154,7 @@ normIndiv <- function(data,
       
       
       # .... 2 Prediction ------ #
+      for (env in forcings.envs) env$controls["forcings"] <- list(forcings[[cn]])
       prediction <- prd0(times = controls$timesD, pars = pars0, fixed = fixed0, deriv = deriv, conditions = cn_prd)
       
       if (nrow(prediction[[1]]) < length(timesD))
@@ -193,7 +218,8 @@ normIndiv <- function(data,
       if (min(eV) > 0) return(X)
       # Adjust negative eigenvalues to 0
       eV[eV<0] <- 0
-      Xout <- e$vectors %*% diag(eV) %*% ginv(e$vectors)
+      # Eigenvectors of a symmetric matrix are orthonormal: inverse = transpose (keeps Xout symmetric)
+      Xout <- e$vectors %*% (eV * t(e$vectors))
       if (corr) diag(Xout) <- 1
       return(Xout)
     }
@@ -242,6 +268,57 @@ normIndiv <- function(data,
   return(myfn)
   
   
+}
+
+
+# Forcings-related functions ----
+
+#' Find the environments of all ODE prediction functions with forcings within a function
+#'
+#' Recursively searches composed functions (e.g. `g*x*p`) and sums of functions for the
+#' prediction functions generated by [Xs] or [Xf] whose ODE model declares forcings.
+#' The forcings of these functions are stored in `controls$forcings` of the returned
+#' environments.
+#'
+#' @param f function object, e.g. prdfn or obsfn
+#' @param depth recursion depth (internal)
+#'
+#' @return list of environments
+#' @md
+#' @keywords internal
+get_forcings_envs <- function(f, depth = 0) {
+  
+  if (!is.function(f) || depth > 50) return(list())
+  
+  candidates <- list()
+  
+  # Composed functions keep the factors p1 and p2 in their environment
+  env <- environment(f)
+  if (inherits(f, "composed") && !is.null(env)) {
+    for (nm in c("p1", "p2")) {
+      if (exists(nm, envir = env, inherits = FALSE))
+        candidates <- c(candidates, get_forcings_envs(get(nm, envir = env, inherits = FALSE), depth + 1))
+    }
+  }
+  
+  # Mappings: either Xs/Xf closures (leaf) or mappings of composed functions
+  for (m in attr(f, "mappings")) {
+    menv <- environment(m)
+    if (is.null(menv)) next
+    if (is.list(menv$controls) && "forcings" %in% names(menv$controls) &&
+        exists("func", envir = menv, inherits = FALSE) && length(attr(menv$func, "forcings"))) {
+      candidates <- c(candidates, list(menv))
+    } else if (exists("outfn", envir = menv, inherits = FALSE)) {
+      candidates <- c(candidates, get_forcings_envs(get("outfn", envir = menv, inherits = FALSE), depth + 1))
+    }
+  }
+  
+  # Remove duplicates
+  out <- list()
+  for (e in candidates) {
+    if (!any(vapply(out, identical, FALSE, e))) out <- c(out, list(e))
+  }
+  out
 }
 
 
@@ -358,17 +435,17 @@ make_pars <- function(parsouter, fixedouter, condition, est.grid,  fixed.grid) {
   
   # 3.2 Look up fixed parameters
   fixed_lookup <- outer_lookup[outer_lookup %in% names(fixedouter)]
-  fixedouter <- NULL
+  fixedinner <- NULL
   if (length(fixed_lookup))
-    fixedouter <- stats::setNames(fixedouter[fixed_lookup], names(fixed_lookup))
+    fixedinner <- stats::setNames(fixedouter[fixed_lookup], names(fixed_lookup))
   
-  # 4 Get fixed parameters from fixed.grid and combine with fixedouter
+  # 4 Get fixed parameters from fixed.grid and combine with fixedinner
   fixed0 <- NULL
   if (nrow(fixed.grid)){
     fixed0 <- stats::setNames(fixed.grid[[condition]], fixed.grid[["parname"]])
     fixed0 <- fixed0[!is.na(fixed0)]
   }
-  fixed0 <- c(fixed0, fixedouter)
+  fixed0 <- c(fixed0, fixedinner)
   
   # 5 Output
   list(pars = pars0, fixed = fixed0)

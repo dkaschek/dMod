@@ -27,6 +27,7 @@ Imports:
     data.table
 Suggests:
     MASS,
+    testthat,
     pander,
     knitr,
     rmarkdown,

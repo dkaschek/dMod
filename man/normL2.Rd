@@ -29,7 +29,12 @@ be used for all individuals}
 
 \item{errmodel}{object of class \link{obsfn}. \code{errmodel} does not need to be defined for all conditions.}
 
-\item{forcings}{list with data frames by individual with the forcings}
+\item{forcings}{Named list (names = conditions) of data frames with columns name, time and
+value, holding the individual forcings. The forcings must be declared in the ODE model
+underlying prd0 (`odemodel(..., forcings = ...)`). For each condition, the forcings of all
+`Xs()`/`Xf()` prediction functions contained in prd0 are set to the condition-specific values
+before the prediction is evaluated. Must provide forcings for all conditions in data.
+NULL (default) if the model has no forcings or the forcings defined in `Xs()` should be used.}
 
 \item{iiv}{Names of the IIV parameters, e.g., "ETA_CL", "ETA_Vc"}
 
